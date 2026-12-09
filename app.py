@@ -63,6 +63,24 @@ div[data-testid="stChatMessage"] { background: rgba(255,255,255,.03); border: 1p
 .stTabs [aria-selected="true"] { color:#00f5d4 !important; }
 textarea, input { background:#0a1122 !important; color:#e8f6ff !important; border-radius:10px !important; }
 .guard { font-size:.72rem; color:#f15bb5; letter-spacing:1px; margin-bottom:.4rem; }
+/* readable chat text */
+div[data-testid="stChatMessage"], div[data-testid="stChatMessage"] * { color: #e8f6ff !important; text-transform: none !important; }
+div[data-testid="stChatMessage"] code { color: #00f5d4 !important; }
+/* dark chat input */
+div[data-testid="stChatInput"] { background: #0a1122 !important; border: 1px solid rgba(0,245,212,.45) !important; border-radius: 14px !important; }
+div[data-testid="stChatInput"] > div, div[data-testid="stChatInput"] div { background: transparent !important; }
+div[data-testid="stChatInput"] textarea { color: #e8f6ff !important; -webkit-text-fill-color: #e8f6ff !important; }
+div[data-testid="stChatInput"] textarea::placeholder { color: #7e93ab !important; -webkit-text-fill-color: #7e93ab !important; }
+div[data-testid="stBottom"], div[data-testid="stBottomBlockContainer"] { background: transparent !important; }
+/* dark uploader */
+[data-testid="stFileUploaderDropzone"] { background: #0a1122 !important; border: 1px dashed rgba(0,245,212,.45) !important; border-radius: 12px; }
+[data-testid="stFileUploaderDropzone"] * { color: #cfe3f5 !important; }
+[data-testid="stFileUploaderFile"], [data-testid="stFileUploaderFile"] * { background: transparent !important; color: #e8f6ff !important; }
+[data-testid="stFileUploader"] section + div { background: rgba(155,93,229,.10) !important; border-radius: 12px; }
+label, [data-testid="stWidgetLabel"] p { color: #9fb4c9 !important; }
+/* stop panels overflowing the screen */
+[data-testid="stColumn"] { min-width: 0 !important; }
+.st-key-left, .st-key-mid, .st-key-right { overflow-x: hidden; box-sizing: border-box; }
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -117,7 +135,7 @@ def friendly(e):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def available_models(key):
-    client = genai.Client(api_key=key)
+    client = make_client(key, 15)
     names = []
     for m in client.models.list():
         acts = getattr(m, "supported_actions", None) or []
@@ -160,6 +178,30 @@ def pick_models(key):
     return base
 
 
+def make_client(key, timeout=40):
+    """Client with a hard time limit and no hidden retries (those caused endless waiting)."""
+    try:
+        opts = types.HttpOptions(timeout=int(timeout * 1000),
+                                 retry_options=types.HttpRetryOptions(attempts=1))
+    except Exception:
+        try:
+            opts = types.HttpOptions(timeout=int(timeout * 1000))
+        except Exception:
+            opts = None
+    return genai.Client(api_key=key, http_options=opts)
+
+
+def cfgs():
+    """Settings that make the model answer fast (thinking off/low); last one = plain."""
+    out = []
+    for kw in ({"thinking_budget": 0}, {"thinking_level": "low"}):
+        try:
+            out.append(types.GenerateContentConfig(thinking_config=types.ThinkingConfig(**kw)))
+        except Exception:
+            pass
+    return out + [None]
+
+
 def fast_cfg():
     """Turn off slow 'thinking' so answers start quickly."""
     try:
@@ -168,14 +210,14 @@ def fast_cfg():
         return None
 
 
-def gen(contents):
+def gen(contents, timeout=45):
     """Call Gemini with retries, backup models and friendly errors."""
-    client = genai.Client(api_key=api_key)
+    client = make_client(api_key, timeout)
     last = None
     for model in pick_models(api_key):
         for attempt in range(2):
             retry = False
-            for cfg in (fast_cfg(), None):
+            for cfg in cfgs():
                 try:
                     text = client.models.generate_content(model=model, contents=contents, config=cfg).text
                     if not text:
@@ -204,17 +246,18 @@ def gen(contents):
     raise AppError(friendly(last) if last else "Gemini is not reachable right now.")
 
 
-def stream_llm(prompt):
+def stream_llm(prompt, timeout=40):
     """Yield the answer piece by piece so text appears immediately."""
-    client = genai.Client(api_key=api_key)
+    client = make_client(api_key, timeout)
     last = None
     for model in pick_models(api_key):
-        for cfg in (fast_cfg(), None):
+        for cfg in cfgs():
             got = False
             try:
                 for ch in client.models.generate_content_stream(model=model, contents=prompt, config=cfg):
                     if ch.text:
                         got = True
+                        st.session_state["last_model"] = model
                         yield ch.text
                 if got:
                     return
@@ -338,7 +381,7 @@ def yt_gemini(url):
             types.Part(text="Write very detailed notes of this ENTIRE video, from start to the very end. "
                             "Put a [MM:SS] (or [H:MM:SS]) timestamp at the start of every 1-2 minutes of content. "
                             "Keep all key statements, names, numbers, examples and who said what."),
-        ]))
+        ]), timeout=300)
     except AppError as e:
         if e.kind == "bad_request":
             raise AppError("Gemini could not open this video. It may be private, age-restricted, deleted, "
@@ -480,7 +523,19 @@ with mid:
                         with st.chat_message("user"):
                             st.markdown(q)
                         with st.chat_message("assistant"):
-                            ans = st.write_stream(stream_llm(prompt))
+                            ph = st.empty()
+                            ph.caption("⏳ Reading your sources...")
+
+                            def pieces():
+                                try:
+                                    for t in stream_llm(prompt):
+                                        ph.empty()
+                                        yield t
+                                finally:
+                                    ph.empty()
+
+                            ans = st.write_stream(pieces())
+                            st.caption(f"Model: {ss.get('last_model', '?')}")
                 except AppError as e:
                     st.error(str(e))
                 else:
