@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import time
 import urllib.parse
 import urllib.request
@@ -159,35 +160,131 @@ def pick_models(key):
     return base
 
 
+def fast_cfg():
+    """Turn off slow 'thinking' so answers start quickly."""
+    try:
+        return types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0))
+    except Exception:
+        return None
+
+
 def gen(contents):
-    """Call Gemini with retries, backup model and friendly errors."""
+    """Call Gemini with retries, backup models and friendly errors."""
     client = genai.Client(api_key=api_key)
     last = None
     for model in pick_models(api_key):
         for attempt in range(2):
-            try:
-                text = client.models.generate_content(model=model, contents=contents).text
-                if not text:
-                    raise AppError("Gemini returned an empty answer (content may have been blocked). "
-                                   "Try rephrasing or using a different source.")
-                return text
-            except AppError:
-                raise
-            except errors.APIError as e:
-                last = e
-                if e.code in (429, 500, 503, 504):
-                    time.sleep(4 * (attempt + 1))
-                    continue
-                if e.code == 404:  # model not available, try the next one
+            retry = False
+            for cfg in (fast_cfg(), None):
+                try:
+                    text = client.models.generate_content(model=model, contents=contents, config=cfg).text
+                    if not text:
+                        raise AppError("Gemini returned an empty answer (content may have been blocked). "
+                                       "Try rephrasing or using a different source.")
+                    return text
+                except AppError:
+                    raise
+                except errors.APIError as e:
+                    last = e
+                    if e.code == 400 and cfg is not None:
+                        continue  # this model does not accept the fast setting: retry plain
+                    if e.code in (429, 500, 503, 504):
+                        retry = True
+                    elif e.code != 404:  # 404 = model not available: just try the next one
+                        raise AppError(friendly(e), "bad_request" if e.code in (400, 403) else "other")
                     break
-                kind = "bad_request" if e.code in (400, 403) else "other"
-                raise AppError(friendly(e), kind)
-            except Exception as e:
-                raise AppError(f"Problem contacting Gemini ({type(e).__name__}: {str(e)[:150]}). Please try again.")
+                except Exception as e:
+                    raise AppError(f"Problem contacting Gemini ({type(e).__name__}: {str(e)[:150]}). Please try again.")
+            if not retry:
+                break
+            time.sleep(2 * (attempt + 1))
     if last is not None and getattr(last, "code", None) == 404:
         raise AppError("No compatible Gemini model was found for your API key. Create a new key at "
                        "aistudio.google.com/apikey and try again. Detail: " + str(last)[:150])
     raise AppError(friendly(last) if last else "Gemini is not reachable right now.")
+
+
+def stream_llm(prompt):
+    """Yield the answer piece by piece so text appears immediately."""
+    client = genai.Client(api_key=api_key)
+    last = None
+    for model in pick_models(api_key):
+        for cfg in (fast_cfg(), None):
+            got = False
+            try:
+                for ch in client.models.generate_content_stream(model=model, contents=prompt, config=cfg):
+                    if ch.text:
+                        got = True
+                        yield ch.text
+                if got:
+                    return
+                break
+            except errors.APIError as e:
+                last = e
+                if got:
+                    yield "\n\n*(connection interrupted, please ask again)*"
+                    return
+                if e.code == 400 and cfg is not None:
+                    continue
+                time.sleep(1)
+                break
+            except Exception as e:
+                raise AppError(f"Problem contacting Gemini ({type(e).__name__}: {str(e)[:150]}). Please try again.")
+    raise AppError(friendly(last) if last else "No answer received from Gemini. Please try again.")
+
+
+STOP = set("the a an and or of to in on for is are was were be this that it with as at by from what who why how "
+           "when which about tell me please give explain kya hai hain ka ki ke ko se mein me aur par ye wo yeh "
+           "koi kuch batao bataye".split())
+
+
+def split_chunks(text, size=2500):
+    out, cur = [], ""
+    for line in text.split("\n"):
+        if cur and len(cur) + len(line) > size:
+            out.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        out.append(cur)
+    return out
+
+
+def retrieve(selected, query, budget=60000):
+    """Send Gemini only the most relevant parts of big sources (much faster than everything)."""
+    total = sum(len(x["text"]) for x in selected)
+    if total <= budget:
+        return "\n\n".join(f"=== SOURCE: {x['name']} ===\n{x['text']}" for x in selected)
+    items = []
+    for si, x in enumerate(selected):
+        if "chunks" not in x:
+            x["chunks"] = split_chunks(x["text"])
+        items += [(si, c) for c in x["chunks"]]
+    n = len(items)
+    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2 and w not in STOP]
+    low = [c.lower() for _, c in items]
+    idf = {w: math.log(1 + n / (1 + sum(1 for t in low if w in t))) for w in words}
+    scores = [sum(t.count(w) * idf[w] for w in words) for t in low]
+    chosen, used = [], 0
+    for i in sorted(range(n), key=lambda i: -scores[i]):
+        if scores[i] <= 0 or used + len(items[i][1]) > budget * 0.7:
+            break
+        chosen.append(i)
+        used += len(items[i][1])
+    for i in range(0, n, max(1, n // 12)):  # spread-out context, helps non-English questions
+        if used + len(items[i][1]) > budget:
+            break
+        if i not in chosen:
+            chosen.append(i)
+            used += len(items[i][1])
+    out, last_src = [], None
+    for i in sorted(chosen):
+        si, c = items[i]
+        if si != last_src:
+            out.append(f"=== SOURCE: {selected[si]['name']} ===")
+            last_src = si
+        out.append(c)
+    return "\n".join(out)
 
 
 def llm(prompt):
@@ -363,7 +460,8 @@ with mid:
         if h2.button("Clear chat", key="clr"):
             ss.chat = []
             st.rerun()
-        with st.container(key="chatbox"):
+        chatbox = st.container(key="chatbox")
+        with chatbox:
             if not ss.chat:
                 st.caption("Add a source, then ask a question. Every answer includes citations, and "
                            "anything not found in your sources will not be answered.")
@@ -375,17 +473,19 @@ with mid:
             if not selected:
                 st.warning("Select at least one source first.")
             else:
-                ss.chat.append({"role": "user", "content": q})
-                hist = "\n".join(f"{m['role']}: {m['content']}" for m in ss.chat[-7:-1])
+                hist = "\n".join(f"{m['role']}: {m['content']}" for m in ss.chat[-6:])
+                prompt = f"{RULES}\n\n{retrieve(selected, q)}\n\nChat so far:\n{hist}\n\nQuestion: {q}"
                 try:
-                    with st.spinner("Reading your sources..."):
-                        ans = llm(f"{RULES}\n\n{context(selected)}\n\nChat so far:\n{hist}\n\nQuestion: {q}")
+                    with chatbox:
+                        with st.chat_message("user"):
+                            st.markdown(q)
+                        with st.chat_message("assistant"):
+                            ans = st.write_stream(stream_llm(prompt))
                 except AppError as e:
-                    ss.chat.pop()
                     st.error(str(e))
                 else:
+                    ss.chat.append({"role": "user", "content": q})
                     ss.chat.append({"role": "assistant", "content": ans})
-                    st.rerun()
 
 # ---------------- RIGHT: STUDIO ----------------
 with right:
