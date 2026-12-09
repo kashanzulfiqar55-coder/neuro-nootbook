@@ -5,6 +5,7 @@ import urllib.parse
 import urllib.request
 import streamlit as st
 from google import genai
+from google.genai import types
 from pypdf import PdfReader
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -123,6 +124,27 @@ def yt_load(url):
     return title, "".join(lines)
 
 
+def yt_gemini(url):
+    """Fallback: Gemini watches the public video itself (no transcript needed)."""
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url)
+    if not m:
+        raise ValueError("This is not a valid YouTube link")
+    vid = m.group(1)
+    client = genai.Client(api_key=api_key)
+    resp = client.models.generate_content(model=MODEL, contents=types.Content(parts=[
+        types.Part(file_data=types.FileData(file_uri=f"https://www.youtube.com/watch?v={vid}")),
+        types.Part(text="Write very detailed notes of this ENTIRE video, from start to the very end. "
+                        "Put a [MM:SS] (or [H:MM:SS]) timestamp at the start of every 1-2 minutes of content. "
+                        "Keep all key statements, names, numbers, examples and who said what."),
+    ]))
+    try:
+        o = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url)
+        title = json.loads(urllib.request.urlopen(o, timeout=6).read())["title"]
+    except Exception:
+        title = f"YouTube {vid}"
+    return title, resp.text
+
+
 def pdf_load(f):
     return "".join(f"\n[Page {i}]\n{p.extract_text() or ''}" for i, p in enumerate(PdfReader(f).pages, 1))
 
@@ -165,12 +187,18 @@ with left:
             url = st.text_input("YouTube link", placeholder="https://youtube.com/watch?v=...")
             if st.button("Add video", key="addyt") and url:
                 try:
-                    with st.spinner("Fetching transcript..."):
-                        name, text = yt_load(url)
+                    try:
+                        with st.spinner("Fetching transcript..."):
+                            name, text = yt_load(url)
+                    except Exception:
+                        with st.spinner("YouTube blocked the transcript. Gemini is watching the video "
+                                        "instead (can take 1-3 minutes for long videos)..."):
+                            name, text = yt_gemini(url)
                     ss.sources.append({"name": name, "kind": "▶", "text": text, "on": True})
                     st.rerun()
                 except Exception as e:
-                    st.error(f"Could not get the transcript (the video needs captions): {e}")
+                    st.error("Could not load this video. It must be public (not private or age-restricted). "
+                             f"Tip: paste the transcript in the Text tab instead. Details: {e}")
         with t2:
             f = st.file_uploader("Upload a PDF", type="pdf")
             if st.button("Add PDF", key="addpdf") and f:
