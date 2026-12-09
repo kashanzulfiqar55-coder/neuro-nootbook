@@ -12,7 +12,7 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 st.set_page_config(page_title="NEURO·NOTEBOOK", page_icon="🧠", layout="wide",
                    initial_sidebar_state="collapsed")
-MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]  # 2nd is a backup with its own quota
+MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]  # safe fallbacks
 
 CSS = """
 <style>
@@ -110,16 +110,61 @@ def friendly(e):
     if code in (500, 503, 504):
         return "Gemini is busy right now. Please try again in a moment."
     if code == 400:
-        return "Gemini rejected this request (the content may be too large or unsupported)."
-    return "Something went wrong while talking to Gemini. Please try again."
+        return f"Gemini rejected this request (content may be too large or unsupported). Detail: {msg[:200]}"
+    return f"Gemini error {code}: {msg[:220]}"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def available_models(key):
+    client = genai.Client(api_key=key)
+    names = []
+    for m in client.models.list():
+        acts = getattr(m, "supported_actions", None) or []
+        if "generateContent" in acts:
+            names.append(m.name.replace("models/", ""))
+    return names
+
+
+AUTO = "Auto (newest Flash)"
+
+
+def auto_models(key):
+    """Ask Google which models this key can use; newest Flash first."""
+    try:
+        names = available_models(key)
+    except Exception:
+        return MODELS
+    skip = ("image", "tts", "live", "audio", "embedding", "robotics", "computer", "imagen", "veo",
+            "gemma", "learnlm", "native", "vision")
+    ok = [n for n in names if n.startswith("gemini") and not any(b in n for b in skip)]
+
+    def ver(n):
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+        return float(m.group(1)) if m else 0.0
+
+    def key_fn(n):
+        group = 0 if ("flash" in n and "lite" not in n) else (1 if "flash-lite" in n else 2)
+        unstable = 1 if ("preview" in n or "exp" in n) else 0
+        return (group, -ver(n), unstable, n)
+
+    ok.sort(key=key_fn)
+    return ok[:3] + [m for m in MODELS if m not in ok[:3]]
+
+
+def pick_models(key):
+    base = auto_models(key)
+    choice = st.session_state.get("model_choice") or os.getenv("GEMINI_MODEL")
+    if choice and choice != AUTO:
+        return [choice] + [m for m in base if m != choice]
+    return base
 
 
 def gen(contents):
     """Call Gemini with retries, backup model and friendly errors."""
     client = genai.Client(api_key=api_key)
     last = None
-    for model in MODELS:
-        for attempt in range(3):
+    for model in pick_models(api_key):
+        for attempt in range(2):
             try:
                 text = client.models.generate_content(model=model, contents=contents).text
                 if not text:
@@ -137,8 +182,11 @@ def gen(contents):
                     break
                 kind = "bad_request" if e.code in (400, 403) else "other"
                 raise AppError(friendly(e), kind)
-            except Exception:
-                raise AppError("Network problem while contacting Gemini. Please try again.")
+            except Exception as e:
+                raise AppError(f"Problem contacting Gemini ({type(e).__name__}: {str(e)[:150]}). Please try again.")
+    if last is not None and getattr(last, "code", None) == 404:
+        raise AppError("No compatible Gemini model was found for your API key. Create a new key at "
+                       "aistudio.google.com/apikey and try again. Detail: " + str(last)[:150])
     raise AppError(friendly(last) if last else "Gemini is not reachable right now.")
 
 
@@ -302,7 +350,13 @@ selected = [s for s in ss.sources if s["on"]]
 # ---------------- MIDDLE: CHAT ----------------
 with mid:
     with st.container(key="mid"):
-        h1, h2 = st.columns([4, 1])
+        h1, hm, h2 = st.columns([3, 1.5, 1])
+        try:
+            model_opts = [AUTO] + available_models(api_key)
+        except Exception:
+            model_opts = [AUTO]
+        hm.selectbox("Gemini model", model_opts, key="model_choice", label_visibility="collapsed",
+                     help="Pick a model, e.g. a Gemini 3.5 one if your key has it. Auto = newest Flash.")
         h1.markdown(f'<div class="ptitle">◈ CHAT · {len(selected)} SOURCE(S) ACTIVE</div>'
                     '<div class="guard">🔒 GROUNDED MODE: answers come only from your sources</div>',
                     unsafe_allow_html=True)
