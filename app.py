@@ -1,17 +1,18 @@
 import os
 import re
 import json
+import time
 import urllib.parse
 import urllib.request
 import streamlit as st
 from google import genai
-from google.genai import types
+from google.genai import types, errors
 from pypdf import PdfReader
 from youtube_transcript_api import YouTubeTranscriptApi
 
 st.set_page_config(page_title="NEURO·NOTEBOOK", page_icon="🧠", layout="wide",
                    initial_sidebar_state="collapsed")
-MODEL = "gemini-2.5-flash"
+MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]  # 2nd is a backup with its own quota
 
 CSS = """
 <style>
@@ -92,9 +93,65 @@ if not api_key:
     st.stop()
 
 
-def llm(prompt):
+class AppError(Exception):
+    def __init__(self, msg, kind="other"):
+        super().__init__(msg)
+        self.kind = kind
+
+
+def friendly(e):
+    code = getattr(e, "code", None)
+    msg = str(e)
+    if code == 429 or "RESOURCE_EXHAUSTED" in msg:
+        return ("Gemini free-tier limit reached (too many requests, or too much text per minute/day). "
+                "Please wait about 1 minute and try again, or use fewer or shorter sources.")
+    if "API key" in msg or code in (401, 403):
+        return "Your Gemini API key is invalid or not allowed. Please check the key and try again."
+    if code in (500, 503, 504):
+        return "Gemini is busy right now. Please try again in a moment."
+    if code == 400:
+        return "Gemini rejected this request (the content may be too large or unsupported)."
+    return "Something went wrong while talking to Gemini. Please try again."
+
+
+def gen(contents):
+    """Call Gemini with retries, backup model and friendly errors."""
     client = genai.Client(api_key=api_key)
-    return client.models.generate_content(model=MODEL, contents=prompt).text
+    last = None
+    for model in MODELS:
+        for attempt in range(3):
+            try:
+                text = client.models.generate_content(model=model, contents=contents).text
+                if not text:
+                    raise AppError("Gemini returned an empty answer (content may have been blocked). "
+                                   "Try rephrasing or using a different source.")
+                return text
+            except AppError:
+                raise
+            except errors.APIError as e:
+                last = e
+                if e.code in (429, 500, 503, 504):
+                    time.sleep(4 * (attempt + 1))
+                    continue
+                if e.code == 404:  # model not available, try the next one
+                    break
+                kind = "bad_request" if e.code in (400, 403) else "other"
+                raise AppError(friendly(e), kind)
+            except Exception:
+                raise AppError("Network problem while contacting Gemini. Please try again.")
+    raise AppError(friendly(last) if last else "Gemini is not reachable right now.")
+
+
+def llm(prompt):
+    return gen(prompt)
+
+
+def add_source(name, kind, text):
+    if not text or not text.strip():
+        st.error("No readable text found in this source (a scanned PDF has no text).")
+        return
+    ss.sources.append({"name": name, "kind": kind, "text": text, "on": True})
+    st.rerun()
 
 
 def stamp(t):
@@ -128,21 +185,27 @@ def yt_gemini(url):
     """Fallback: Gemini watches the public video itself (no transcript needed)."""
     m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url)
     if not m:
-        raise ValueError("This is not a valid YouTube link")
+        raise AppError("This is not a valid YouTube link.")
     vid = m.group(1)
-    client = genai.Client(api_key=api_key)
-    resp = client.models.generate_content(model=MODEL, contents=types.Content(parts=[
-        types.Part(file_data=types.FileData(file_uri=f"https://www.youtube.com/watch?v={vid}")),
-        types.Part(text="Write very detailed notes of this ENTIRE video, from start to the very end. "
-                        "Put a [MM:SS] (or [H:MM:SS]) timestamp at the start of every 1-2 minutes of content. "
-                        "Keep all key statements, names, numbers, examples and who said what."),
-    ]))
+    try:
+        text = gen(types.Content(parts=[
+            types.Part(file_data=types.FileData(file_uri=f"https://www.youtube.com/watch?v={vid}")),
+            types.Part(text="Write very detailed notes of this ENTIRE video, from start to the very end. "
+                            "Put a [MM:SS] (or [H:MM:SS]) timestamp at the start of every 1-2 minutes of content. "
+                            "Keep all key statements, names, numbers, examples and who said what."),
+        ]))
+    except AppError as e:
+        if e.kind == "bad_request":
+            raise AppError("Gemini could not open this video. It may be private, age-restricted, deleted, "
+                           "region-locked or too long. Try a public video, or paste its transcript "
+                           "in the Text tab.")
+        raise
     try:
         o = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url)
         title = json.loads(urllib.request.urlopen(o, timeout=6).read())["title"]
     except Exception:
         title = f"YouTube {vid}"
-    return title, resp.text
+    return title, text
 
 
 def pdf_load(f):
@@ -156,10 +219,16 @@ def condense(text):
 
 
 def context(selected):
-    ctx = "\n\n".join(f"=== SOURCE: {s['name']} ===\n{s['text']}" for s in selected)
-    if len(ctx) > 700000:
-        ctx = "\n\n".join(f"=== SOURCE: {s['name']} ===\n{condense(s['text'])}" for s in selected)
-    return ctx
+    total = sum(len(x["text"]) for x in selected)
+    parts = []
+    for x in selected:
+        body = x["text"]
+        if total > 400000:  # too big: use cached condensed notes
+            if "notes" not in x:
+                x["notes"] = condense(x["text"]) if len(x["text"]) > 100000 else x["text"]
+            body = x["notes"]
+        parts.append("=== SOURCE: " + x["name"] + " ===\n" + body)
+    return "\n\n".join(parts)[:500000]
 
 
 RULES = ("You are a source-grounded research assistant. Use ONLY the sources below. Never use outside "
@@ -194,22 +263,25 @@ with left:
                         with st.spinner("YouTube blocked the transcript. Gemini is watching the video "
                                         "instead (can take 1-3 minutes for long videos)..."):
                             name, text = yt_gemini(url)
-                    ss.sources.append({"name": name, "kind": "▶", "text": text, "on": True})
-                    st.rerun()
-                except Exception as e:
-                    st.error("Could not load this video. It must be public (not private or age-restricted). "
-                             f"Tip: paste the transcript in the Text tab instead. Details: {e}")
+                    add_source(name, "▶", text)
+                except AppError as e:
+                    st.error(str(e))
+                except Exception:
+                    st.error("Could not load this video. Use a public video, or paste its transcript "
+                             "in the Text tab.")
         with t2:
             f = st.file_uploader("Upload a PDF", type="pdf")
             if st.button("Add PDF", key="addpdf") and f:
-                ss.sources.append({"name": f.name, "kind": "📄", "text": pdf_load(f), "on": True})
-                st.rerun()
+                try:
+                    pdf_text = pdf_load(f)
+                except Exception:
+                    pdf_text = ""
+                add_source(f.name, "📄", pdf_text)
         with t3:
             title = st.text_input("Title", placeholder="Note title")
             body = st.text_area("Paste your text", height=120)
             if st.button("Add text", key="addtxt") and body:
-                ss.sources.append({"name": title or "Pasted text", "kind": "✍", "text": body, "on": True})
-                st.rerun()
+                add_source(title or "Pasted text", "✍", body)
 
         st.markdown("---")
         st.markdown('<div class="ptitle">YOUR SOURCES</div>', unsafe_allow_html=True)
@@ -251,10 +323,15 @@ with mid:
             else:
                 ss.chat.append({"role": "user", "content": q})
                 hist = "\n".join(f"{m['role']}: {m['content']}" for m in ss.chat[-7:-1])
-                with st.spinner("Reading your sources..."):
-                    ans = llm(f"{RULES}\n\n{context(selected)}\n\nChat so far:\n{hist}\n\nQuestion: {q}")
-                ss.chat.append({"role": "assistant", "content": ans})
-                st.rerun()
+                try:
+                    with st.spinner("Reading your sources..."):
+                        ans = llm(f"{RULES}\n\n{context(selected)}\n\nChat so far:\n{hist}\n\nQuestion: {q}")
+                except AppError as e:
+                    ss.chat.pop()
+                    st.error(str(e))
+                else:
+                    ss.chat.append({"role": "assistant", "content": ans})
+                    st.rerun()
 
 # ---------------- RIGHT: STUDIO ----------------
 with right:
@@ -271,18 +348,21 @@ with right:
                         if not selected:
                             st.warning("Select a source first.")
                         else:
-                            with st.spinner(f"Creating {name}..."):
-                                ctx = context(selected)
-                                if task == "MINDMAP":
-                                    out = llm(f"{RULES}\n\n{ctx}\n\nReturn ONLY valid Graphviz DOT code for a "
-                                              "mind map (no markdown fences). Start with: digraph G { rankdir=LR; "
-                                              "bgcolor=transparent; node [shape=box style=\"rounded,filled\" "
-                                              "fillcolor=\"#0b1d2a\" color=\"#00f5d4\" fontcolor=white]; "
-                                              "edge [color=\"#9b5de5\"]; ...")
-                                    out = re.sub(r"```\w*", "", out).strip()
-                                else:
-                                    out = llm(f"{RULES}\n\n{ctx}\n\nTask: {task}")
-                            ss.studio = {"title": f"{icon} {name}", "body": out, "map": task == "MINDMAP"}
+                            try:
+                                with st.spinner(f"Creating {name}..."):
+                                    ctx = context(selected)
+                                    if task == "MINDMAP":
+                                        out = llm(f"{RULES}\n\n{ctx}\n\nReturn ONLY valid Graphviz DOT code for a "
+                                                  "mind map (no markdown fences). Start with: digraph G { rankdir=LR; "
+                                                  "bgcolor=transparent; node [shape=box style=\"rounded,filled\" "
+                                                  "fillcolor=\"#0b1d2a\" color=\"#00f5d4\" fontcolor=white]; "
+                                                  "edge [color=\"#9b5de5\"]; ...")
+                                        out = re.sub(r"```\w*", "", out).strip()
+                                    else:
+                                        out = llm(f"{RULES}\n\n{ctx}\n\nTask: {task}")
+                                ss.studio = {"title": f"{icon} {name}", "body": out, "map": task == "MINDMAP"}
+                            except AppError as e:
+                                st.error(str(e))
         if ss.studio:
             st.markdown("---")
             st.markdown(f'<div class="ptitle">{ss.studio["title"].upper()}</div>', unsafe_allow_html=True)
