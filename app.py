@@ -2,10 +2,15 @@ import os
 import re
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 import time
 import urllib.parse
 import urllib.request
 import streamlit as st
+try:
+    import httpx
+except ImportError:
+    httpx = None
 from google import genai
 from google.genai import types, errors
 from pypdf import PdfReader
@@ -81,6 +86,10 @@ label, [data-testid="stWidgetLabel"] p { color: #9fb4c9 !important; }
 /* stop panels overflowing the screen */
 [data-testid="stColumn"] { min-width: 0 !important; }
 .st-key-left, .st-key-mid, .st-key-right { overflow-x: hidden; box-sizing: border-box; }
+[data-testid="stFileUploader"] * { background-color: transparent !important; color: #dbe7f3 !important; }
+[data-testid="stFileUploader"] svg { fill: #00f5d4 !important; }
+[data-testid="stFileUploaderDropzone"] { background: #0a1122 !important; }
+[data-testid="stFileUploaderFile"] { background: rgba(155,93,229,.14) !important; border-radius: 10px; }
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -171,11 +180,38 @@ def auto_models(key):
 
 
 def pick_models(key):
+    """Order: your choice, last model that worked, then newest first. Slow/failing models are skipped for 10 min."""
     base = auto_models(key)
-    choice = st.session_state.get("model_choice") or os.getenv("GEMINI_MODEL")
+    state = st.session_state
+    bad = {m for m, t in state.get("bad_models", {}).items() if time.time() - t < 600}
+    choice = state.get("model_choice") or os.getenv("GEMINI_MODEL")
+    order = []
     if choice and choice != AUTO:
-        return [choice] + [m for m in base if m != choice]
-    return base
+        order.append(choice)
+    if state.get("good_model"):
+        order.append(state["good_model"])
+    order += base
+    out = list(dict.fromkeys(order))
+    return [m for m in out if m not in bad] or out
+
+
+def mark_bad(model):
+    st.session_state.setdefault("bad_models", {})[model] = time.time()
+
+
+def is_timeout(e):
+    if httpx is not None and isinstance(e, httpx.TimeoutException):
+        return True
+    return isinstance(e, TimeoutError) or "Timeout" in type(e).__name__
+
+
+def with_timeout(fn, seconds, *args):
+    """Run fn but give up after `seconds` (YouTube blocking can otherwise hang forever)."""
+    ex = ThreadPoolExecutor(1)
+    try:
+        return ex.submit(fn, *args).result(timeout=seconds)
+    finally:
+        ex.shutdown(wait=False)
 
 
 def make_client(key, timeout=40):
@@ -202,52 +238,8 @@ def cfgs():
     return out + [None]
 
 
-def fast_cfg():
-    """Turn off slow 'thinking' so answers start quickly."""
-    try:
-        return types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0))
-    except Exception:
-        return None
-
-
-def gen(contents, timeout=45):
-    """Call Gemini with retries, backup models and friendly errors."""
-    client = make_client(api_key, timeout)
-    last = None
-    for model in pick_models(api_key):
-        for attempt in range(2):
-            retry = False
-            for cfg in cfgs():
-                try:
-                    text = client.models.generate_content(model=model, contents=contents, config=cfg).text
-                    if not text:
-                        raise AppError("Gemini returned an empty answer (content may have been blocked). "
-                                       "Try rephrasing or using a different source.")
-                    return text
-                except AppError:
-                    raise
-                except errors.APIError as e:
-                    last = e
-                    if e.code == 400 and cfg is not None:
-                        continue  # this model does not accept the fast setting: retry plain
-                    if e.code in (429, 500, 503, 504):
-                        retry = True
-                    elif e.code != 404:  # 404 = model not available: just try the next one
-                        raise AppError(friendly(e), "bad_request" if e.code in (400, 403) else "other")
-                    break
-                except Exception as e:
-                    raise AppError(f"Problem contacting Gemini ({type(e).__name__}: {str(e)[:150]}). Please try again.")
-            if not retry:
-                break
-            time.sleep(2 * (attempt + 1))
-    if last is not None and getattr(last, "code", None) == 404:
-        raise AppError("No compatible Gemini model was found for your API key. Create a new key at "
-                       "aistudio.google.com/apikey and try again. Detail: " + str(last)[:150])
-    raise AppError(friendly(last) if last else "Gemini is not reachable right now.")
-
-
-def stream_llm(prompt, timeout=40):
-    """Yield the answer piece by piece so text appears immediately."""
+def stream_llm(prompt, timeout=12):
+    """Yield the answer piece by piece. A slow or failing model is skipped quickly."""
     client = make_client(api_key, timeout)
     last = None
     for model in pick_models(api_key):
@@ -256,24 +248,47 @@ def stream_llm(prompt, timeout=40):
             try:
                 for ch in client.models.generate_content_stream(model=model, contents=prompt, config=cfg):
                     if ch.text:
+                        if not got:
+                            st.session_state["last_model"] = model
+                            st.session_state["good_model"] = model
                         got = True
-                        st.session_state["last_model"] = model
                         yield ch.text
                 if got:
                     return
-                break
+                break  # empty answer: try the next model
             except errors.APIError as e:
                 last = e
                 if got:
                     yield "\n\n*(connection interrupted, please ask again)*"
                     return
                 if e.code == 400 and cfg is not None:
-                    continue
-                time.sleep(1)
-                break
+                    continue  # this model does not accept the fast setting: retry plain
+                if e.code in (429, 500, 503, 504, 404):
+                    mark_bad(model)
+                    break
+                raise AppError(friendly(e), "bad_request" if e.code in (400, 403) else "other")
             except Exception as e:
+                if is_timeout(e):
+                    last = e
+                    mark_bad(model)
+                    if got:
+                        yield "\n\n*(connection interrupted, please ask again)*"
+                        return
+                    break
                 raise AppError(f"Problem contacting Gemini ({type(e).__name__}: {str(e)[:150]}). Please try again.")
+    if last is not None and is_timeout(last):
+        raise AppError("Gemini did not respond in time on any model. Please try again in a minute.")
+    if last is not None and getattr(last, "code", None) == 404:
+        raise AppError("No compatible Gemini model was found for your API key. Create a new key at "
+                       "aistudio.google.com/apikey and try again.")
     raise AppError(friendly(last) if last else "No answer received from Gemini. Please try again.")
+
+
+def gen(contents, timeout=12):
+    text = "".join(stream_llm(contents, timeout))
+    if not text.strip():
+        raise AppError("Gemini returned an empty answer. Please try again.")
+    return text
 
 
 STOP = set("the a an and or of to in on for is are was were be this that it with as at by from what who why how "
@@ -381,7 +396,7 @@ def yt_gemini(url):
             types.Part(text="Write very detailed notes of this ENTIRE video, from start to the very end. "
                             "Put a [MM:SS] (or [H:MM:SS]) timestamp at the start of every 1-2 minutes of content. "
                             "Keep all key statements, names, numbers, examples and who said what."),
-        ]), timeout=300)
+        ]), timeout=120)
     except AppError as e:
         if e.kind == "bad_request":
             raise AppError("Gemini could not open this video. It may be private, age-restricted, deleted, "
@@ -446,7 +461,7 @@ with left:
                 try:
                     try:
                         with st.spinner("Fetching transcript..."):
-                            name, text = yt_load(url)
+                            name, text = with_timeout(yt_load, 15, url)
                     except Exception:
                         with st.spinner("YouTube blocked the transcript. Gemini is watching the video "
                                         "instead (can take 1-3 minutes for long videos)..."):
