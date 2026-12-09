@@ -20,3 +20,8 @@ Get a free key at https://aistudio.google.com/apikey and paste it in the sidebar
 
 ## Note
 YouTube transcripts work only for videos that have captions.
+
+## If YouTube blocks transcripts
+Cloud servers are often blocked by YouTube. The app automatically falls back to Gemini's
+built-in YouTube video understanding (public videos only). You can also paste a transcript
+manually in the Text tab.
